@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><script>window.__ERGO_DB_MODE="local";
+/* Ergo Storage: saving data in apps made with Ergo AI (ergoai.dev). Nothing to set up.
+ *
+ *   await ergo.db.set('settings', { theme: 'dark' })   // this visitor only
+ *   await ergo.db.get('settings')                      // -> { theme: 'dark' } or null
+ *   await ergo.shared.add('orders', { item: 'Cake' })  // everyone using the app sees it
+ *   await ergo.shared.list('orders/')                  // -> [{ key, value, updatedAt }], oldest first
+ *   await ergo.db.remove('settings')
+ *
+ * Values are any JSON (up to 100 KB each). Keys are text (1-200 characters).
+ * On a site published with Ergo AI the data is saved online. In a downloaded copy it stays in the browser.
+ */
+(function () {
+  if (window.ergo && window.ergo.db) return;
+  var mode = window.__ERGO_DB_MODE || 'local';
+  var MAX = 100 * 1024;
+  function fail(m) { return Promise.reject(new Error('Ergo Storage: ' + m)); }
+  function okKey(k) { return typeof k === 'string' && k.length > 0 && k.length <= 200 && !/[\u0000-\u001f]/.test(k); }
+  function newId() { return ('00000000' + Date.now().toString(36)).slice(-9) + '-' + Math.random().toString(36).slice(2, 8); }
+  var call;
+
+  if (mode === 'http') {
+    // Published site: saved on the server for this site
+    call = function (scope, op, a) {
+      return fetch('/__ergo/db/' + scope, {
+        method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ op: op, key: a.key, value: a.value, prefix: a.prefix })
+      }).then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (j) {
+          if (!r.ok) throw new Error(j.error || ('Ergo Storage error ' + r.status));
+          return j.result;
+        });
+      });
+    };
+  } else if (mode === 'bridge') {
+    // Preview in the Ergo AI workspace (website or phone app): the workspace saves it for the app
+    var n = 0, wait = {};
+    window.addEventListener('message', function (e) {
+      var d = e.data && e.data.ergoDbReply;
+      if (!d || !wait[d.id]) return;
+      var w = wait[d.id]; delete wait[d.id];
+      if (d.ok) w.res(d.result); else w.rej(new Error(d.error || 'Ergo Storage error'));
+    });
+    call = function (scope, op, a) {
+      return new Promise(function (res, rej) {
+        var id = ++n; wait[id] = { res: res, rej: rej };
+        var msg = { ergoDb: { id: id, scope: scope, op: op, key: a.key, value: a.value, prefix: a.prefix } };
+        if (window.ReactNativeWebView) window.ReactNativeWebView.postMessage(JSON.stringify(msg)); // the Ergo AI phone app
+        else parent.postMessage(msg, '*');
+        setTimeout(function () { if (wait[id]) { delete wait[id]; rej(new Error('Ergo Storage: no answer, try again')); } }, 15000);
+      });
+    };
+  } else {
+    // 'local': this browser only (downloaded copies, other hosts). 'memory': test runs, nothing is kept.
+    var mem = {};
+    var box = function (scope) {
+      var k = '__ergo_db_' + scope;
+      return {
+        read: function () {
+          if (mode === 'memory') return mem[k] || (mem[k] = {});
+          try { return JSON.parse(localStorage.getItem(k) || '{}'); } catch (e) { return mem[k] || (mem[k] = {}); }
+        },
+        write: function (o) {
+          if (mode === 'memory') { mem[k] = o; return; }
+          try { localStorage.setItem(k, JSON.stringify(o)); } catch (e) { mem[k] = o; }
+        }
+      };
+    };
+    var copy = function (v) { return v === undefined ? null : JSON.parse(JSON.stringify(v)); };
+    call = function (scope, op, a) {
+      return new Promise(function (res) {
+        var b = box(scope), o = b.read(), r = null;
+        if (op === 'get') r = Object.prototype.hasOwnProperty.call(o, a.key) ? copy(o[a.key].v) : null;
+        else if (op === 'set') { o[a.key] = { v: copy(a.value), t: new Date().toISOString() }; b.write(o); r = true; }
+        else if (op === 'remove') { r = Object.prototype.hasOwnProperty.call(o, a.key); delete o[a.key]; b.write(o); }
+        else if (op === 'list') {
+          r = Object.keys(o).filter(function (k) { return k.indexOf(a.prefix || '') === 0; }).sort()
+            .map(function (k) { return { key: k, value: copy(o[k].v), updatedAt: o[k].t }; });
+        }
+        setTimeout(function () { res(r); }, 0);
+      });
+    };
+  }
+
+  function store(scope) {
+    var api = {
+      get: function (key) { return okKey(key) ? call(scope, 'get', { key: key }) : fail('the key must be text (1-200 characters)'); },
+      set: function (key, value) {
+        if (!okKey(key)) return fail('the key must be text (1-200 characters)');
+        var json;
+        try { json = JSON.stringify(value === undefined ? null : value); } catch (e) { return fail('the value must be plain data (text, numbers, lists, objects)'); }
+        if (json.length > MAX) return fail('the value is too big (max 100 KB)');
+        return call(scope, 'set', { key: key, value: JSON.parse(json) });
+      },
+      remove: function (key) { return okKey(key) ? call(scope, 'remove', { key: key }) : fail('the key must be text (1-200 characters)'); },
+      list: function (prefix) { return call(scope, 'list', { prefix: prefix == null ? '' : String(prefix) }); },
+      // Add to a list without overwriting what others added at the same time
+      add: function (list, value) {
+        var key = String(list || 'items').replace(/\/+$/, '') + '/' + newId();
+        return api.set(key, value).then(function () { return { key: key, value: value }; });
+      }
+    };
+    return api;
+  }
+  window.ergo = { db: store('me'), shared: store('shared'), mode: mode };
+})();
+</script>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#143b31">
+  <title>Kitchen Display — Juniper & Flame</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body class="staff-body">
+  <header class="staff-header">
+    <div class="container staff-nav">
+      <a class="brand" href="./index.html" aria-label="Juniper and Flame home">
+        <span class="brand-mark">J</span>
+        <span class="brand-name">Juniper & Flame<small>Back of house</small></span>
+      </a>
+      <nav class="staff-nav-links" aria-label="Staff navigation">
+        <a href="./index.html">Ordering</a>
+        <a class="active" href="./kitchen.html" aria-current="page">Kitchen</a>
+        <a href="./reception.html">Reception</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="staff-main">
+    <div class="staff-title-row">
+      <div>
+        <span class="eyebrow">Live kitchen display</span>
+        <h1>Order stage system</h1>
+        <p>New tickets appear automatically · <span id="lastUpdated">Updated just now</span></p>
+      </div>
+      <div class="title-actions">
+        <span class="live-indicator"><span class="live-dot"></span>Live</span>
+        <button class="btn btn-secondary" id="soundToggle" type="button" aria-pressed="true"></button>
+        <button class="btn btn-secondary" id="refreshOrders" type="button"><span id="refreshIcon"></span>Refresh</button>
+      </div>
+    </div>
+
+    <section class="stat-grid" aria-label="Kitchen summary">
+      <article class="stat-card"><span class="stat-icon" id="statReceivedIcon"></span><div><span class="stat-value" id="receivedCount">0</span><span class="stat-label">New tickets</span></div></article>
+      <article class="stat-card"><span class="stat-icon orange" id="statPreparingIcon"></span><div><span class="stat-value" id="preparingCount">0</span><span class="stat-label">Being prepared</span></div></article>
+      <article class="stat-card"><span class="stat-icon amber" id="statReadyIcon"></span><div><span class="stat-value" id="readyCount">0</span><span class="stat-label">Ready to serve</span></div></article>
+      <article class="stat-card"><span class="stat-icon" id="statTimeIcon"></span><div><span class="stat-value" id="averageTime">0m</span><span class="stat-label">Average active time</span></div></article>
+    </section>
+
+    <div class="kitchen-toolbar">
+      <div class="filter-tabs" id="kitchenFilters" role="tablist" aria-label="Filter kitchen orders">
+        <button class="filter-tab active" type="button" data-filter="active" role="tab">Active <span id="activeFilterCount">0</span></button>
+        <button class="filter-tab" type="button" data-filter="received" role="tab">Received <span id="receivedFilterCount">0</span></button>
+        <button class="filter-tab" type="button" data-filter="preparing" role="tab">Preparing <span id="preparingFilterCount">0</span></button>
+        <button class="filter-tab" type="button" data-filter="ready" role="tab">Ready <span id="readyFilterCount">0</span></button>
+        <button class="filter-tab" type="button" data-filter="completed" role="tab">Completed <span id="completedFilterCount">0</span></button>
+      </div>
+      <button class="btn btn-ghost" id="resetDemo" type="button">Reset demo data</button>
+    </div>
+
+    <section class="kitchen-grid" id="kitchenGrid" aria-live="polite"></section>
+  </main>
+
+  <div class="toast-region" id="toastRegion" aria-live="polite" aria-atomic="true"></div>
+  <div id="modalRoot"></div>
+
+  <script src="./store.js"></script>
+  <script src="./kitchen.js"></script>
+</body>
+</html>
