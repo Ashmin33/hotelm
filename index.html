@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><script>window.__ERGO_DB_MODE="local";
+/* Ergo Storage: saving data in apps made with Ergo AI (ergoai.dev). Nothing to set up.
+ *
+ *   await ergo.db.set('settings', { theme: 'dark' })   // this visitor only
+ *   await ergo.db.get('settings')                      // -> { theme: 'dark' } or null
+ *   await ergo.shared.add('orders', { item: 'Cake' })  // everyone using the app sees it
+ *   await ergo.shared.list('orders/')                  // -> [{ key, value, updatedAt }], oldest first
+ *   await ergo.db.remove('settings')
+ *
+ * Values are any JSON (up to 100 KB each). Keys are text (1-200 characters).
+ * On a site published with Ergo AI the data is saved online. In a downloaded copy it stays in the browser.
+ */
+(function () {
+  if (window.ergo && window.ergo.db) return;
+  var mode = window.__ERGO_DB_MODE || 'local';
+  var MAX = 100 * 1024;
+  function fail(m) { return Promise.reject(new Error('Ergo Storage: ' + m)); }
+  function okKey(k) { return typeof k === 'string' && k.length > 0 && k.length <= 200 && !/[\u0000-\u001f]/.test(k); }
+  function newId() { return ('00000000' + Date.now().toString(36)).slice(-9) + '-' + Math.random().toString(36).slice(2, 8); }
+  var call;
+
+  if (mode === 'http') {
+    // Published site: saved on the server for this site
+    call = function (scope, op, a) {
+      return fetch('/__ergo/db/' + scope, {
+        method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ op: op, key: a.key, value: a.value, prefix: a.prefix })
+      }).then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (j) {
+          if (!r.ok) throw new Error(j.error || ('Ergo Storage error ' + r.status));
+          return j.result;
+        });
+      });
+    };
+  } else if (mode === 'bridge') {
+    // Preview in the Ergo AI workspace (website or phone app): the workspace saves it for the app
+    var n = 0, wait = {};
+    window.addEventListener('message', function (e) {
+      var d = e.data && e.data.ergoDbReply;
+      if (!d || !wait[d.id]) return;
+      var w = wait[d.id]; delete wait[d.id];
+      if (d.ok) w.res(d.result); else w.rej(new Error(d.error || 'Ergo Storage error'));
+    });
+    call = function (scope, op, a) {
+      return new Promise(function (res, rej) {
+        var id = ++n; wait[id] = { res: res, rej: rej };
+        var msg = { ergoDb: { id: id, scope: scope, op: op, key: a.key, value: a.value, prefix: a.prefix } };
+        if (window.ReactNativeWebView) window.ReactNativeWebView.postMessage(JSON.stringify(msg)); // the Ergo AI phone app
+        else parent.postMessage(msg, '*');
+        setTimeout(function () { if (wait[id]) { delete wait[id]; rej(new Error('Ergo Storage: no answer, try again')); } }, 15000);
+      });
+    };
+  } else {
+    // 'local': this browser only (downloaded copies, other hosts). 'memory': test runs, nothing is kept.
+    var mem = {};
+    var box = function (scope) {
+      var k = '__ergo_db_' + scope;
+      return {
+        read: function () {
+          if (mode === 'memory') return mem[k] || (mem[k] = {});
+          try { return JSON.parse(localStorage.getItem(k) || '{}'); } catch (e) { return mem[k] || (mem[k] = {}); }
+        },
+        write: function (o) {
+          if (mode === 'memory') { mem[k] = o; return; }
+          try { localStorage.setItem(k, JSON.stringify(o)); } catch (e) { mem[k] = o; }
+        }
+      };
+    };
+    var copy = function (v) { return v === undefined ? null : JSON.parse(JSON.stringify(v)); };
+    call = function (scope, op, a) {
+      return new Promise(function (res) {
+        var b = box(scope), o = b.read(), r = null;
+        if (op === 'get') r = Object.prototype.hasOwnProperty.call(o, a.key) ? copy(o[a.key].v) : null;
+        else if (op === 'set') { o[a.key] = { v: copy(a.value), t: new Date().toISOString() }; b.write(o); r = true; }
+        else if (op === 'remove') { r = Object.prototype.hasOwnProperty.call(o, a.key); delete o[a.key]; b.write(o); }
+        else if (op === 'list') {
+          r = Object.keys(o).filter(function (k) { return k.indexOf(a.prefix || '') === 0; }).sort()
+            .map(function (k) { return { key: k, value: copy(o[k].v), updatedAt: o[k].t }; });
+        }
+        setTimeout(function () { res(r); }, 0);
+      });
+    };
+  }
+
+  function store(scope) {
+    var api = {
+      get: function (key) { return okKey(key) ? call(scope, 'get', { key: key }) : fail('the key must be text (1-200 characters)'); },
+      set: function (key, value) {
+        if (!okKey(key)) return fail('the key must be text (1-200 characters)');
+        var json;
+        try { json = JSON.stringify(value === undefined ? null : value); } catch (e) { return fail('the value must be plain data (text, numbers, lists, objects)'); }
+        if (json.length > MAX) return fail('the value is too big (max 100 KB)');
+        return call(scope, 'set', { key: key, value: JSON.parse(json) });
+      },
+      remove: function (key) { return okKey(key) ? call(scope, 'remove', { key: key }) : fail('the key must be text (1-200 characters)'); },
+      list: function (prefix) { return call(scope, 'list', { prefix: prefix == null ? '' : String(prefix) }); },
+      // Add to a list without overwriting what others added at the same time
+      add: function (list, value) {
+        var key = String(list || 'items').replace(/\/+$/, '') + '/' + newId();
+        return api.set(key, value).then(function () { return { key: key, value: value }; });
+      }
+    };
+    return api;
+  }
+  window.ergo = { db: store('me'), shared: store('shared'), mode: mode };
+})();
+</script>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#174d3d">
+  <meta name="description" content="Order from your table at Ash Eats. Fresh food, live order tracking, and easy feedback.">
+  <title>Ash Eats — Table Ordering</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <header class="customer-header">
+    <div class="container customer-nav">
+      <a class="brand" href="./index.html" aria-label="Juniper and Flame home">
+        <span class="brand-mark">A</span>
+        <span class="brand-name">Ash Eats<small>Kitchen · Bar · Table</small></span>
+      </a>
+      <div class="nav-actions">
+        <div class="staff-links" aria-label="Staff pages">
+          <a href="./kitchen.html">Kitchen</a>
+          <a href="./reception.html">Reception</a>
+        </div>
+        <label class="table-pill">
+          <span>Your table</span>
+          <select id="tableSelect" aria-label="Select your table">
+            <option value="1">Table 01</option>
+            <option value="2">Table 02</option>
+            <option value="3">Table 03</option>
+            <option value="4">Table 04</option>
+            <option value="5">Table 05</option>
+            <option value="6">Table 06</option>
+          </select>
+        </label>
+        <button class="btn btn-primary cart-button" id="openCart" type="button" aria-label="Open your order">
+          <span id="cartIcon"></span>
+          <span class="cart-label">Your order</span>
+          <span class="cart-count" id="cartCount">0</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container hero-inner">
+        <div>
+          <span class="eyebrow">Good food, right to your table</span>
+          <h1>A little fire.<br>A lot of <em>flavor.</em></h1>
+          <p>Browse our seasonal menu, send your order straight to the kitchen, and follow every step from your table.</p>
+          <div class="hero-meta">
+            <span id="clockIcon"></span><span>Open today · 11:00–22:30</span>
+            <span>·</span>
+            <span>No app or sign-up needed</span>
+          </div>
+        </div>
+        <div class="hero-visual" aria-hidden="true">
+          <img class="hero-image" src="https://images.unsplash.com/photo-1414235077428-338989a2e8c0?auto=format&fit=crop&w=900&q=85" alt="">
+          <div class="hero-note">
+            <strong>Made for the moment</strong>
+            <span>Seasonal ingredients · Thoughtfully sourced</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="container">
+      <section class="order-tracker" id="orderTracker" hidden aria-live="polite"></section>
+      <section class="menu-section" id="menu">
+        <div class="section-heading">
+          <div>
+            <span class="eyebrow">Explore the menu</span>
+            <h2>What are you craving?</h2>
+            <p>Prepared fresh when you order.</p>
+          </div>
+          <label class="menu-search">
+            <span id="searchIcon"></span>
+            <input class="input" id="menuSearch" type="search" placeholder="Search the menu…" aria-label="Search the menu">
+          </label>
+        </div>
+        <div class="category-tabs" id="categoryTabs" role="tablist" aria-label="Menu categories"></div>
+        <div class="menu-grid" id="menuGrid"></div>
+      </section>
+    </div>
+
+    <section class="feedback-strip">
+      <div class="container feedback-inner">
+        <div class="feedback-copy">
+          <span class="eyebrow">We’re all ears</span>
+          <h2>How did we do?</h2>
+          <p>Share a quick rating, a kind word, or let reception know if something needs attention.</p>
+        </div>
+        <div class="feedback-actions">
+          <button class="btn btn-accent" id="openFeedback" type="button"><span id="feedbackIcon"></span>Leave feedback</button>
+          <button class="btn btn-secondary" id="openComplaint" type="button"><span id="complaintIcon"></span>Report an issue</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="customer-footer">
+    <div class="container footer-inner">
+      <span>© 2026 Juniper & Flame · Table ordering made simple</span>
+      <div class="socials" aria-label="Follow us on social media">
+        <a class="social-link" href="https://www.instagram.com/" target="_blank" rel="noopener noreferrer" aria-label="Instagram" title="Instagram">IG</a>
+        <a class="social-link" href="https://www.facebook.com/" target="_blank" rel="noopener noreferrer" aria-label="Facebook" title="Facebook">f</a>
+        <a class="social-link" href="https://www.tiktok.com/" target="_blank" rel="noopener noreferrer" aria-label="TikTok" title="TikTok">♪</a>
+        <a class="social-link" href="https://x.com/" target="_blank" rel="noopener noreferrer" aria-label="X" title="X">𝕏</a>
+      </div>
+    </div>
+  </footer>
+
+  <div id="drawerRoot"></div>
+  <div id="modalRoot"></div>
+  <div class="toast-region" id="toastRegion" aria-live="polite" aria-atomic="true"></div>
+
+  <script src="./store.js"></script>
+  <script src="./script.js"></script>
+</body>
+</html>
