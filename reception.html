@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><script>window.__ERGO_DB_MODE="local";
+/* Ergo Storage: saving data in apps made with Ergo AI (ergoai.dev). Nothing to set up.
+ *
+ *   await ergo.db.set('settings', { theme: 'dark' })   // this visitor only
+ *   await ergo.db.get('settings')                      // -> { theme: 'dark' } or null
+ *   await ergo.shared.add('orders', { item: 'Cake' })  // everyone using the app sees it
+ *   await ergo.shared.list('orders/')                  // -> [{ key, value, updatedAt }], oldest first
+ *   await ergo.db.remove('settings')
+ *
+ * Values are any JSON (up to 100 KB each). Keys are text (1-200 characters).
+ * On a site published with Ergo AI the data is saved online. In a downloaded copy it stays in the browser.
+ */
+(function () {
+  if (window.ergo && window.ergo.db) return;
+  var mode = window.__ERGO_DB_MODE || 'local';
+  var MAX = 100 * 1024;
+  function fail(m) { return Promise.reject(new Error('Ergo Storage: ' + m)); }
+  function okKey(k) { return typeof k === 'string' && k.length > 0 && k.length <= 200 && !/[\u0000-\u001f]/.test(k); }
+  function newId() { return ('00000000' + Date.now().toString(36)).slice(-9) + '-' + Math.random().toString(36).slice(2, 8); }
+  var call;
+
+  if (mode === 'http') {
+    // Published site: saved on the server for this site
+    call = function (scope, op, a) {
+      return fetch('/__ergo/db/' + scope, {
+        method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ op: op, key: a.key, value: a.value, prefix: a.prefix })
+      }).then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (j) {
+          if (!r.ok) throw new Error(j.error || ('Ergo Storage error ' + r.status));
+          return j.result;
+        });
+      });
+    };
+  } else if (mode === 'bridge') {
+    // Preview in the Ergo AI workspace (website or phone app): the workspace saves it for the app
+    var n = 0, wait = {};
+    window.addEventListener('message', function (e) {
+      var d = e.data && e.data.ergoDbReply;
+      if (!d || !wait[d.id]) return;
+      var w = wait[d.id]; delete wait[d.id];
+      if (d.ok) w.res(d.result); else w.rej(new Error(d.error || 'Ergo Storage error'));
+    });
+    call = function (scope, op, a) {
+      return new Promise(function (res, rej) {
+        var id = ++n; wait[id] = { res: res, rej: rej };
+        var msg = { ergoDb: { id: id, scope: scope, op: op, key: a.key, value: a.value, prefix: a.prefix } };
+        if (window.ReactNativeWebView) window.ReactNativeWebView.postMessage(JSON.stringify(msg)); // the Ergo AI phone app
+        else parent.postMessage(msg, '*');
+        setTimeout(function () { if (wait[id]) { delete wait[id]; rej(new Error('Ergo Storage: no answer, try again')); } }, 15000);
+      });
+    };
+  } else {
+    // 'local': this browser only (downloaded copies, other hosts). 'memory': test runs, nothing is kept.
+    var mem = {};
+    var box = function (scope) {
+      var k = '__ergo_db_' + scope;
+      return {
+        read: function () {
+          if (mode === 'memory') return mem[k] || (mem[k] = {});
+          try { return JSON.parse(localStorage.getItem(k) || '{}'); } catch (e) { return mem[k] || (mem[k] = {}); }
+        },
+        write: function (o) {
+          if (mode === 'memory') { mem[k] = o; return; }
+          try { localStorage.setItem(k, JSON.stringify(o)); } catch (e) { mem[k] = o; }
+        }
+      };
+    };
+    var copy = function (v) { return v === undefined ? null : JSON.parse(JSON.stringify(v)); };
+    call = function (scope, op, a) {
+      return new Promise(function (res) {
+        var b = box(scope), o = b.read(), r = null;
+        if (op === 'get') r = Object.prototype.hasOwnProperty.call(o, a.key) ? copy(o[a.key].v) : null;
+        else if (op === 'set') { o[a.key] = { v: copy(a.value), t: new Date().toISOString() }; b.write(o); r = true; }
+        else if (op === 'remove') { r = Object.prototype.hasOwnProperty.call(o, a.key); delete o[a.key]; b.write(o); }
+        else if (op === 'list') {
+          r = Object.keys(o).filter(function (k) { return k.indexOf(a.prefix || '') === 0; }).sort()
+            .map(function (k) { return { key: k, value: copy(o[k].v), updatedAt: o[k].t }; });
+        }
+        setTimeout(function () { res(r); }, 0);
+      });
+    };
+  }
+
+  function store(scope) {
+    var api = {
+      get: function (key) { return okKey(key) ? call(scope, 'get', { key: key }) : fail('the key must be text (1-200 characters)'); },
+      set: function (key, value) {
+        if (!okKey(key)) return fail('the key must be text (1-200 characters)');
+        var json;
+        try { json = JSON.stringify(value === undefined ? null : value); } catch (e) { return fail('the value must be plain data (text, numbers, lists, objects)'); }
+        if (json.length > MAX) return fail('the value is too big (max 100 KB)');
+        return call(scope, 'set', { key: key, value: JSON.parse(json) });
+      },
+      remove: function (key) { return okKey(key) ? call(scope, 'remove', { key: key }) : fail('the key must be text (1-200 characters)'); },
+      list: function (prefix) { return call(scope, 'list', { prefix: prefix == null ? '' : String(prefix) }); },
+      // Add to a list without overwriting what others added at the same time
+      add: function (list, value) {
+        var key = String(list || 'items').replace(/\/+$/, '') + '/' + newId();
+        return api.set(key, value).then(function () { return { key: key, value: value }; });
+      }
+    };
+    return api;
+  }
+  window.ergo = { db: store('me'), shared: store('shared'), mode: mode };
+})();
+</script>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#143b31">
+  <title>Reception — Juniper & Flame</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body class="staff-body">
+  <header class="staff-header">
+    <div class="container staff-nav">
+      <a class="brand" href="./index.html" aria-label="Juniper and Flame home">
+        <span class="brand-mark">J</span>
+        <span class="brand-name">Juniper & Flame<small>Front of house</small></span>
+      </a>
+      <nav class="staff-nav-links" aria-label="Staff navigation">
+        <a href="./index.html">Ordering</a>
+        <a href="./kitchen.html">Kitchen</a>
+        <a class="active" href="./reception.html" aria-current="page">Reception</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="staff-main">
+    <div class="staff-title-row">
+      <div>
+        <span class="eyebrow">Front-of-house command center</span>
+        <h1>Reception overview</h1>
+        <p>Complete orders, respond to delays, and keep every table looked after.</p>
+      </div>
+      <div class="title-actions">
+        <span class="live-indicator"><span class="live-dot"></span>Live</span>
+        <button class="btn btn-secondary" id="exportReport" type="button"><span id="exportIcon"></span>Export report</button>
+        <a class="btn btn-primary" href="./index.html"><span id="newOrderIcon"></span>New order</a>
+      </div>
+    </div>
+
+    <section class="stat-grid" aria-label="Reception summary">
+      <article class="stat-card"><span class="stat-icon" id="statActiveIcon"></span><div><span class="stat-value" id="activeOrders">0</span><span class="stat-label">Active orders</span></div></article>
+      <article class="stat-card"><span class="stat-icon orange" id="statSalesIcon"></span><div><span class="stat-value" id="todaySales">$0</span><span class="stat-label">Today’s completed sales</span></div></article>
+      <article class="stat-card"><span class="stat-icon amber" id="statDelayedIcon"></span><div><span class="stat-value" id="delayedOrders">0</span><span class="stat-label">Delayed orders</span></div></article>
+      <article class="stat-card"><span class="stat-icon red" id="statComplaintIcon"></span><div><span class="stat-value" id="openComplaints">0</span><span class="stat-label">Open complaints</span></div></article>
+    </section>
+
+    <div class="reception-layout">
+      <section class="panel">
+        <div class="panel-head">
+          <div><h2>Order management</h2><p>Each table and order ID is tracked separately.</p></div>
+          <div class="panel-tools">
+            <input class="input compact-input" id="orderSearch" type="search" placeholder="Order, table, guest…" aria-label="Search orders">
+            <select class="select compact-input" id="orderFilter" aria-label="Filter orders">
+              <option value="active">Active orders</option>
+              <option value="all">All orders</option>
+              <option value="completed">Completed</option>
+              <option value="delayed">Delayed</option>
+            </select>
+          </div>
+        </div>
+        <div class="order-list" id="orderList" aria-live="polite"></div>
+      </section>
+
+      <aside class="side-stack">
+        <section class="panel">
+          <div class="panel-head"><div><h2>Needs attention</h2><p>Delays and service flags</p></div><span class="badge badge-red" id="attentionCount">0</span></div>
+          <div class="attention-list" id="attentionList"></div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head"><div><h2>Guest feedback</h2><p id="averageRating">No ratings yet</p></div><span id="feedbackStars"></span></div>
+          <div class="feedback-list" id="feedbackList"></div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head"><div><h2>Complaints</h2><p>Reception response queue</p></div><span class="badge badge-neutral" id="complaintCount">0</span></div>
+          <div class="tabs" role="tablist" aria-label="Complaint filters">
+            <button class="tab-button active" type="button" data-complaint-filter="open">Open</button>
+            <button class="tab-button" type="button" data-complaint-filter="resolved">Resolved</button>
+          </div>
+          <div id="complaintList"></div>
+        </section>
+      </aside>
+    </div>
+
+    <section class="panel" style="margin-top:20px">
+      <div class="panel-head"><div><h2>Six-table overview</h2><p>Live occupancy based on active orders and open service issues</p></div><span class="small muted" id="occupancyText">0 of 6 occupied</span></div>
+      <div class="table-overview" id="tableOverview"></div>
+    </section>
+  </main>
+
+  <div class="toast-region" id="toastRegion" aria-live="polite" aria-atomic="true"></div>
+  <div id="modalRoot"></div>
+
+  <script src="./store.js"></script>
+  <script src="./reception.js"></script>
+</body>
+</html>
